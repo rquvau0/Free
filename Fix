@@ -84,33 +84,39 @@ print("[Hub] Executor: " .. EXECUTOR_NAME)
 -- CẤU HÌNH
 --------------------------------------------------------------------
 local CONFIG = {
-	HUB_NAME = "W-azuzu Hub",
-	UPDATE_DATE = "14/12/2026",
-	DISCORD_URL = "https://discord.gg/KRvsaQWv",
+	HUB_NAME = "W-Azuzu Hub",
+	UPDATE_DATE = "17/12/2026",
+	DISCORD_URL = "https://discord.gg/sA9rBRsD",
 	SCRIPT_URL = "",
 	MUSIC_URL = "https://raw.githubusercontent.com/Dan41/Roblox-Scripts/refs/heads/main/Youtube%20Music%20Player/YoutubeMusicPlayer.lua",
 	SETTINGS_FILE = "WAzuzuHub_settings.json",
 
-	-- Mặc định dùng GUI dự phòng để tránh mảng đen trên màn hình mobile 640x302
-	USE_LIBRARY = false,
-	GUI_PARENT = "playergui",
+	-- Giao diện Fluent UI (không dùng GUI dự phòng; tự kick nếu quá 60s chưa tải được GUI)
+	GUI_LOAD_TIMEOUT = 60,
+	GUI_PARENT = "auto",
+	TOGGLE_IMAGE_ID = "", -- Dán rbxassetid://... hoặc ID số ảnh nếu muốn thay ảnh khác
+	TOGGLE_IMAGE_URL = "", -- Hoặc dán link ảnh trực tiếp (nếu executor hỗ trợ getcustomasset)
+	TOGGLE_IMAGE_FILE = "WAzuzuHub_logo.jpg", -- File cache ảnh logo W-Azuzu Hub
+	TOGGLE_BTN_SIZE = nil, -- nil = tự căn chỉnh ~1/3 logo Roblox theo từng màn hình PC/điện thoại
 
 	-- Đánh
 	ATTACK_METHOD = "remote",
 	TOOL_REMOTE = "M1Remote",
 	ATTACK_RANGE = 30,
 	ATTACK_RANGE_EXTRA = 6,
-	DEFAULT_ATTACK_DELAY = 0.2,
+	DEFAULT_ATTACK_DELAY = 0,
 	ATTACK_BURST = 5,
-	COMBO_MAX = 3,
-	COMBO_MAX_BY_TOOL = { melee = 3, sword = 4, ["blox fruit"] = 4, gun = 3 },
-	BEHIND_TURN_RATE = 5.5, -- rad/giây, tốc độ xoay theo quái khi farm Behind
+	COMBO_MAX = 3, -- số bước combo mặc định (Gun và các loại khác)
+	COMBO_BY_TOOLTIP = { -- tham số remote chạy từ 1 tới số này rồi quay về 1
+		melee = 3,
+		sword = 4,
+		["blox fruit"] = 4,
+	},
 
 	-- Farm quái / boss
 	FARM_NO_DAMAGE_TIMEOUT = 3,
-	FARM_PAUSE_TIME = 0.3,
+	FARM_PAUSE_TIME = 1,
 	WATCHDOG_TIMEOUT = 40,
-	BEHIND_FACE_GUARD = 0.15,
 
 	-- Đảo / quest
 	ISLAND_MARGIN = 250,
@@ -315,6 +321,9 @@ local state = {
 	noTargetSince = nil,
 	lastScan = 0,
 	lastAttack = 0,
+	lastFarmAttack = 0,
+	lastManualAttack = 0,
+	respawnAt = 0,
 	weaponMissing = false,
 	paused = false,
 	pauseUntil = 0,
@@ -326,10 +335,11 @@ local state = {
 	style = "Upper",
 	farmMethod = "Tween",
 	autoAttack = true,
+	fastAttack = true,
 	attackDelay = CONFIG.DEFAULT_ATTACK_DELAY,
 	posX = 0,
 	posY = 0,
-	posZ = 8,
+	posZ = 6,
 	flyHigh = false,
 	flyDetect = 2,
 	flyHeight = 100,
@@ -378,7 +388,7 @@ do
 
 	local saved = tonumber(settings.attackDelay)
 	if saved then
-		state.attackDelay = math.clamp(saved, 0.05, 5)
+		state.attackDelay = math.clamp(saved, 0, 5)
 	end
 end
 
@@ -399,10 +409,13 @@ local function saveSetting(key, value)
 	end)
 end
 
+local currentTool = nil
+local lastEquipCheck = 0
+
 local ctl = {
-	target = nil, targetModel = nil, hoverPos = nil, paused = false, char = nil,
+	target = nil, targetModel = nil, hoverPos = nil, paused = false, attackPaused = false, char = nil,
 	flyUntil = 0, tilted = false, refTarget = nil, refYaw = nil,
-	topDelta = 0, topAt = 0, facingSince = nil,
+	topDelta = 0, topAt = 0,
 	holdRotation = nil, holdTilted = false, lastRotation = nil, lastTilted = false,
 	uprightYaw = nil, progressAt = os.clock(),
 	topModel = nil, topParts = {}, topBuilt = 0, topInit = false,
@@ -442,20 +455,6 @@ end
 local function log(text)
 	print("[Hub] " .. text)
 	setStatus(text)
-end
-
-local function bindTap(btn, fn)
-	local last = 0
-	local function fire()
-		local now = os.clock()
-		if now - last < 0.12 then
-			return
-		end
-		last = now
-		fn()
-	end
-	btn.Activated:Connect(fire)
-	btn.MouseButton1Click:Connect(fire)
 end
 
 local function getMode()
@@ -593,8 +592,8 @@ local function richColor(c)
 	)
 end
 
-local MARK_ON = '<font size="20" color="' .. richColor(PALETTE.green) .. '">●</font>'
-local MARK_OFF = '<font size="20" color="' .. richColor(PALETTE.red) .. '">●</font>'
+local MARK_ON = '<font size="34" color="' .. richColor(PALETTE.green) .. '">●</font>'
+local MARK_OFF = '<font size="34" color="' .. richColor(PALETTE.red) .. '">●</font>'
 
 --------------------------------------------------------------------
 -- KHOÁ VẬT LÝ + HEARTBEAT ĐIỀU KHIỂN VỊ TRÍ
@@ -631,16 +630,7 @@ local function styleCFrame(basePos, yaw)
 		side = forward
 	end
 
-	local z = state.posZ
-	local offset = Vector3.zero
-	if z ~= 0 then
-		offset = direction * z + right * state.posX + side * state.posY
-		if offset.Magnitude > 0.001 then
-			offset = offset.Unit * math.abs(z)
-		else
-			offset = direction * z
-		end
-	end
+	local offset = direction * state.posZ + right * state.posX + side * state.posY
 
 	local rotation = yaw
 	local tilted = false
@@ -664,6 +654,11 @@ do
 	end
 
 	function measureTop(model, hrp)
+		local head = model:FindFirstChild("Head")
+		if head and head:IsA("BasePart") and head.Transparency < 0.95 then
+			return math.max(partTopY(head) - hrp.Position.Y, 0.5)
+		end
+
 		if ctl.topModel ~= model or os.clock() - ctl.topBuilt > 3 then
 			ctl.topModel = model
 			ctl.topBuilt = os.clock()
@@ -671,7 +666,9 @@ do
 			local parts = {}
 			for _, d in ipairs(model:GetDescendants()) do
 				if d:IsA("BasePart") and d.Transparency < 0.95 and d.Size.Magnitude < 200
-					and not d:FindFirstAncestorOfClass("Tool") then
+					and not d:FindFirstAncestorOfClass("Tool")
+					and not d:FindFirstAncestorOfClass("Accessory")
+					and not d:FindFirstAncestorOfClass("Hat") then
 					table.insert(parts, d)
 				end
 			end
@@ -692,41 +689,16 @@ do
 	end
 end
 
-local function followBackYaw(target, root, dt)
+-- Behind / Reverse With Behind: hướng tham chiếu = hướng quái đang quay ngay lúc này (không làm mượt, không chờ),
+-- quái quay lưng đi đâu thì nhân vật ra sau lưng quái ở đó ngay khung hình kế tiếp
+local function followBackYaw(target)
 	local look = target.CFrame.LookVector
 	local flat = Vector3.new(look.X, 0, look.Z)
 	if flat.Magnitude < 0.05 then
 		return
 	end
-	flat = flat.Unit
 
-	local now = os.clock()
-	local away = Vector3.new(root.Position.X - target.Position.X, 0, root.Position.Z - target.Position.Z)
-	local facingMe = away.Magnitude > 0.5 and flat:Dot(away.Unit) > 0.6
-
-	if facingMe then
-		ctl.facingSince = ctl.facingSince or now
-		if now - ctl.facingSince < CONFIG.BEHIND_FACE_GUARD then
-			return
-		end
-	else
-		ctl.facingSince = nil
-	end
-
-	local rate = CONFIG.BEHIND_TURN_RATE
-	if not rate or rate <= 0 then
-		ctl.refYaw = CFrame.lookAt(Vector3.zero, flat)
-		return
-	end
-
-	local cur = (ctl.refYaw or yawRotation(target.CFrame)).LookVector
-	local curAngle = math.atan2(cur.X, cur.Z)
-	local tgtAngle = math.atan2(flat.X, flat.Z)
-	local diff = (tgtAngle - curAngle + math.pi) % (2 * math.pi) - math.pi
-	local maxStep = rate * math.min(dt, 0.1)
-	local step = math.clamp(diff, -maxStep, maxStep)
-	local newAngle = curAngle + step
-	ctl.refYaw = CFrame.lookAt(Vector3.zero, Vector3.new(math.sin(newAngle), 0, math.cos(newAngle)))
+	ctl.refYaw = CFrame.lookAt(Vector3.zero, flat.Unit)
 end
 
 local function applyPhysicsLock(char, hrp, hum, rotation)
@@ -882,13 +854,12 @@ local function driverStep(dt)
 		if ctl.refTarget ~= target then
 			ctl.refTarget = target
 			ctl.refYaw = yawRotation(target.CFrame)
-			ctl.facingSince = nil
 			ctl.topAt = 0
 			ctl.topInit = false
 		end
 
 		if isBehindStyle(state.style) then
-			followBackYaw(target, root, dt)
+			followBackYaw(target)
 		end
 
 		if now - ctl.topAt > 0.2 and ctl.targetModel then
@@ -911,8 +882,11 @@ local function driverStep(dt)
 		end
 
 		if state.farmMethod == "Tween" then
-			local alpha = 1 - (0.7 ^ (math.min(dt, 0.1) * 60))
-			goal = root.CFrame:Lerp(goal, alpha)
+			local dist = (goal.Position - root.Position).Magnitude
+			if dist > 20 then
+				local step = math.min(dist, 350 * math.min(dt, 0.1))
+				goal = CFrame.new(root.Position + (goal.Position - root.Position).Unit * step) * (goal - goal.Position)
+			end
 		end
 
 		ctl.lastRotation = goal - goal.Position
@@ -943,7 +917,21 @@ end))
 track(localPlayer.CharacterAdded:Connect(function()
 	state.farmIsland = nil
 	state.farmPos = nil
+	state.weaponMissing = false
+	state.respawnAt = os.clock()
+	currentTool = nil
+	lastEquipCheck = 0
+	ctl.target = nil
+	ctl.targetModel = nil
+	ctl.hoverPos = nil
+	ctl.attackPaused = false
+	ctl.flyUntil = 0
 	ctl.progressAt = os.clock()
+	task.defer(function()
+		if alive() and getMode() then
+			pcall(refreshWeapon)
+		end
+	end)
 end))
 
 local function holdAt(position)
@@ -974,6 +962,7 @@ local function clearFarm()
 	ctl.hoverPos = nil
 	ctl.holdRotation = nil
 	ctl.holdTilted = false
+	ctl.attackPaused = false
 	ctl.flyUntil = 0
 	releasePhysicsLock()
 end
@@ -1132,8 +1121,8 @@ local function invokeWithTimeout(remote, args, timeout)
 
 	local waited = 0
 	while not done and waited < timeout do
-		task.wait(0.1)
-		waited = waited + 0.1
+		task.wait(0.03)
+		waited = waited + 0.03
 	end
 
 	return done, okCall, results, errMsg
@@ -1346,7 +1335,7 @@ local function travelToIsland(isl)
 			near = true
 		end
 	end
-	if not near and islandMobsNear(isl, CONFIG.MOB_NEAR_RADIUS) then
+	if not near and islandMobsNear(isl, math.max(CONFIG.MOB_NEAR_RADIUS, CONFIG.FARM_AREA_RADIUS)) then
 		near = true
 	end
 
@@ -1371,8 +1360,6 @@ end
 --------------------------------------------------------------------
 -- VŨ KHÍ VÀ ĐÁNH
 --------------------------------------------------------------------
-local currentTool = nil
-local lastEquipCheck = 0
 local remoteCache = setmetatable({}, { __mode = "k" })
 local WEAPON_TIPS = { melee = true, ["blox fruit"] = true, sword = true, gun = true }
 
@@ -1425,12 +1412,10 @@ local function toolRemote(tool)
 	return remote
 end
 
+-- Tham số remote chạy vòng theo loại vũ khí: Melee 1 -> 3, Sword 1 -> 4, Blox Fruit 1 -> 4 (loại khác dùng COMBO_MAX)
 local function burstFire(remote, tool)
-	local maxCombo = CONFIG.COMBO_MAX
-	if tool and typeof(tool) == "Instance" and tool:IsA("Tool") then
-		maxCombo = CONFIG.COMBO_MAX_BY_TOOL[string.lower(tool.ToolTip)] or maxCombo
-	end
-	local c = ctl.combo % maxCombo
+	local maxCombo = CONFIG.COMBO_BY_TOOLTIP[string.lower(tool.ToolTip)] or CONFIG.COMBO_MAX
+	local c = ctl.combo
 	for _ = 1, CONFIG.ATTACK_BURST do
 		c = c % maxCombo + 1
 		remote:FireServer(c)
@@ -1495,10 +1480,23 @@ local function fireTool(tool)
 	end
 end
 
+local function normalClickOnce(char)
+	pcall(function()
+		local tool = currentTool
+		if tool and tool.Parent == char then
+			clickTool(tool)
+		end
+		local camera = workspace.CurrentCamera
+		local view = camera and camera.ViewportSize or Vector2.new(1920, 1080)
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton1(Vector2.new(view.X - 10, view.Y * 0.5))
+	end)
+end
+
 local function attack(char)
 	local now = os.clock()
 
-	if now - lastEquipCheck >= 0.2 and weaponStale(char) then
+	if now - lastEquipCheck >= 0.05 and weaponStale(char) then
 		lastEquipCheck = now
 		refreshWeapon()
 	end
@@ -1515,6 +1513,58 @@ local function attack(char)
 
 	fireTool(tool)
 end
+
+-- Fast Attack đồng bộ theo từng khung hình Heartbeat (5 remote/frame giống fast.txt)
+local function fastAttackStep()
+	if not state.autoAttack or ctl.paused then
+		return
+	end
+
+	local now = os.clock()
+	local delay = state.fastAttack and 0 or state.attackDelay
+
+	if ctl.target and ctl.target.Parent then
+		if ctl.attackPaused or now < ctl.flyUntil then
+			return
+		end
+		if delay > 0 and now - state.lastFarmAttack < delay then
+			return
+		end
+
+		local char, root = getParts()
+		if not char then
+			return
+		end
+
+		local reach = math.max(CONFIG.ATTACK_RANGE, math.abs(state.posZ) + CONFIG.ATTACK_RANGE_EXTRA)
+		if (ctl.target.Position - root.Position).Magnitude <= reach then
+			state.lastFarmAttack = now
+			attack(char)
+		end
+	elseif not getMode() and not state.candy_running then
+		if delay > 0 and now - state.lastManualAttack < delay then
+			return
+		end
+
+		local char = getParts()
+		if char then
+			local tool = char:FindFirstChildOfClass("Tool")
+			if tool and WEAPON_TIPS[string.lower(tool.ToolTip)] then
+				state.lastManualAttack = now
+				fireTool(tool)
+			end
+		end
+	end
+end
+
+local lastFastAttackError = 0
+track(RunService.Heartbeat:Connect(function()
+	local ok, err = pcall(fastAttackStep)
+	if not ok and os.clock() - lastFastAttackError > 2 then
+		lastFastAttackError = os.clock()
+		print("[Hub] LỖI Fast Attack: " .. tostring(err))
+	end
+end))
 
 local function attackLoop(opts)
 	local kills = 0
@@ -1593,6 +1643,7 @@ local function attackLoop(opts)
 				}
 				ctl.target = nearest.hrp
 				ctl.targetModel = nearest.model
+				ctl.hoverPos = nil
 				ctl.combo = 0
 				state.farmPos = root.Position
 				ctl.progressAt = now
@@ -1604,11 +1655,13 @@ local function attackLoop(opts)
 			local now = os.clock()
 
 			if now < pausedUntil then
+				ctl.attackPaused = true
 				report(opts.statusText, " | tạm dừng")
 				task.wait(0.05)
 			else
 				if pausedUntil > 0 then
 					pausedUntil = 0
+					ctl.attackPaused = false
 					ctl.target = current.hrp_cached or current.model:FindFirstChild("HumanoidRootPart")
 					ctl.targetModel = current.model
 					ctl.hoverPos = nil
@@ -1635,7 +1688,7 @@ local function attackLoop(opts)
 
 				if now < ctl.flyUntil then
 					report(opts.statusText, " | Fly High")
-					task.wait(0.1)
+					task.wait(0.05)
 				else
 					local stopped = false
 					if state.autoAttack and not state.weaponMissing and current.hum then
@@ -1647,31 +1700,28 @@ local function attackLoop(opts)
 
 						if now - current.dmgAt >= CONFIG.FARM_NO_DAMAGE_TIMEOUT then
 							stopped = true
+							ctl.attackPaused = true
 							pausedUntil = now + CONFIG.FARM_PAUSE_TIME
 							current.hrp_cached = ctl.target
 							ctl.target = nil
 							ctl.targetModel = nil
 							ctl.hoverPos = nil
 							releasePhysicsLock()
-							report(opts.statusText, " | không nhận damage, tạm dừng")
+							normalClickOnce(character)
+							report(opts.statusText, " | không nhận damage, tạm dừng 1s")
 							task.wait(0.05)
 						end
 					end
 
 					if not stopped then
-						if state.autoAttack then
-							local targetHrp = ctl.target
-							local reach = math.max(CONFIG.ATTACK_RANGE, math.abs(state.posZ) + CONFIG.ATTACK_RANGE_EXTRA)
-							if targetHrp and (targetHrp.Position - root.Position).Magnitude <= reach then
-								attack(character)
-							end
-						end
+						ctl.attackPaused = false
 						report(opts.statusText)
-						task.wait(state.attackDelay)
+						task.wait(0.05)
 					end
 				end
 			end
 		else
+			ctl.attackPaused = false
 			if not noMobSince then
 				noMobSince = os.clock()
 			end
@@ -1679,12 +1729,23 @@ local function attackLoop(opts)
 			if opts.onNoMob and opts.onNoMob(os.clock() - noMobSince) then
 				noMobSince = os.clock()
 			end
-			task.wait(0.5)
+			task.wait(0.15)
 		end
 	end
 
-	ctl.target = nil
-	ctl.targetModel = nil
+	ctl.attackPaused = false
+	if outcome ~= "died" then
+		local _, root = getParts()
+		if root and ctl.target then
+			dropTarget(root)
+		else
+			ctl.target = nil
+			ctl.targetModel = nil
+		end
+	else
+		ctl.target = nil
+		ctl.targetModel = nil
+	end
 	return outcome, kills
 end
 
@@ -1784,29 +1845,41 @@ end
 local function levelCycle()
 	if not getParts() then
 		setStatus("Đang chờ nhân vật hồi sinh...")
-		task.wait(1)
+		task.wait(0.05)
 		return
 	end
 
 	local level = getLevel()
 	if not level then
 		log("Không thấy Players." .. localPlayer.Name .. ".Level")
-		task.wait(3)
+		task.wait(1)
 		return
 	end
 
 	local isl, opt = planAndTravel(level, "level")
 	if not isl then
 		if modeActive("level") then
-			setStatus("Chưa lập được kế hoạch farm, thử lại sau 3 giây")
-			task.wait(3)
+			setStatus("Chưa lập được kế hoạch farm, thử lại sau 2 giây")
+			task.wait(2)
 		end
 		return
 	end
 
+	-- Sau khi hồi sinh, UI Main.Quest tạo lại trong PlayerGui nên chờ ngắn tối đa 0.6s để đọc đúng quest đang nhận
+	local q = getQuestProgress()
+	if state.respawnAt > 0 and os.clock() - state.respawnAt < 2 and (not q or not q.cur) then
+		local waitUi = os.clock()
+		while os.clock() - waitUi < 0.6 and modeActive("level") do
+			q = getQuestProgress()
+			if q and q.visible and q.cur and q.max then
+				break
+			end
+			task.wait(0.05)
+		end
+	end
+
 	local acceptedAt = os.clock()
 	local useUi = false
-	local q = getQuestProgress()
 	local resumed = q and q.visible and q.cur and q.max and q.cur < q.max
 		and string.find(string.lower(q.text), string.lower(opt.mob), 1, true) ~= nil
 
@@ -1820,7 +1893,7 @@ local function levelCycle()
 		if opt.boss and result ~= "Accepted" then
 			bossBlockedUntil[opt.mob] = os.clock() + CONFIG.BOSS_QUEST_RETRY
 			log("Không nhận được quest boss " .. opt.mob .. ", quay về quest quái thường")
-			task.wait(0.5)
+			task.wait(0.2)
 			return
 		end
 
@@ -1834,10 +1907,8 @@ local function levelCycle()
 					useUi = true
 					break
 				end
-				task.wait(0.1)
+				task.wait(0.05)
 			end
-		else
-			task.wait(0.3)
 		end
 	end
 
@@ -1899,7 +1970,7 @@ end
 local function noQuestCycle()
 	if not getParts() then
 		setStatus("Đang chờ nhân vật hồi sinh...")
-		task.wait(1)
+		task.wait(0.05)
 		return
 	end
 
@@ -1948,7 +2019,7 @@ local function nearestCycle()
 	if not root then
 		setStatus("Đang chờ nhân vật hồi sinh...")
 		state.nearestCenter = nil
-		task.wait(1)
+		task.wait(0.05)
 		return
 	end
 
@@ -1978,7 +2049,7 @@ end
 local function bossCycle()
 	if not getParts() then
 		setStatus("Đang chờ nhân vật hồi sinh...")
-		task.wait(1)
+		task.wait(0.05)
 		return
 	end
 
@@ -2026,7 +2097,7 @@ end
 local function eventCycle(mode, mobName, title)
 	if not getParts() then
 		setStatus("Đang chờ nhân vật hồi sinh...")
-		task.wait(1)
+		task.wait(0.05)
 		return
 	end
 
@@ -2076,30 +2147,25 @@ local function safeRun(fn)
 	end
 end
 
+local MODE_CYCLES = {
+	saw = sawCycle,
+	pole = poleCycle,
+	boss = bossCycle,
+	level = levelCycle,
+	noquest = noQuestCycle,
+	nearest = nearestCycle,
+}
+
 local function workerLoop()
 	local farmActive = false
 
 	while alive() do
 		local mode = getMode()
+		local cycleFn = mode and MODE_CYCLES[mode]
 
-		if mode == "saw" then
+		if cycleFn then
 			farmActive = true
-			safeRun(sawCycle)
-		elseif mode == "pole" then
-			farmActive = true
-			safeRun(poleCycle)
-		elseif mode == "boss" then
-			farmActive = true
-			safeRun(bossCycle)
-		elseif mode == "level" then
-			farmActive = true
-			safeRun(levelCycle)
-		elseif mode == "noquest" then
-			farmActive = true
-			safeRun(noQuestCycle)
-		elseif mode == "nearest" then
-			farmActive = true
-			safeRun(nearestCycle)
+			safeRun(cycleFn)
 		else
 			if farmActive then
 				farmActive = false
@@ -2321,7 +2387,7 @@ do
 			hrp.AssemblyLinearVelocity = Vector3.zero
 			hrp.AssemblyAngularVelocity = Vector3.zero
 
-			if state.autoAttack and now - state.lastAttack >= state.attackDelay then
+			if state.autoAttack and (state.fastAttack or now - state.lastAttack >= state.attackDelay) then
 				state.lastAttack = now
 				attack(char)
 			end
@@ -2342,6 +2408,7 @@ do
 			if targetHum and now - state.damageAt >= CONFIG.NO_DAMAGE_TIMEOUT then
 				state.pauseUntil = now + CONFIG.PAUSE_FLY_TIME
 				state.damageTarget = nil
+				normalClickOnce(char)
 				return
 			end
 
@@ -3620,49 +3687,65 @@ do
 end
 
 --------------------------------------------------------------------
--- GUI: THÀNH PHẦN DÙNG CHUNG, GUI DỰ PHÒNG, GUI THƯ VIỆN VANISUI
+-- GUI: THÀNH PHẦN DÙNG CHUNG & FLUENT UI
 --------------------------------------------------------------------
-local makeFallbackUi, makeNullUi, loadLibrary, makeLibraryUi, styleGui, placeGui
+local loadLibrary, makeLibraryUi, placeGui
 
 do
 	local WHITE = Color3.new(1, 1, 1)
-	local GREEN = PALETTE.green
+	local EMBEDDED_LOGO_B64 = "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"
+	local B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	local B64_DEC = {}
+	for i = 1, #B64_ALPHA do
+		B64_DEC[string.byte(B64_ALPHA, i)] = i - 1
+	end
 
-	local THEME_NATIVE = {
-		row = Color3.fromRGB(42, 42, 52),
-		field = Color3.fromRGB(28, 28, 34),
-		accent = PALETTE.blue,
-		on = PALETTE.green,
-		off = Color3.fromRGB(85, 85, 100),
-		fill = PALETTE.blue,
-		text = WHITE,
-		font = Enum.Font.GothamBold,
-		radius = 6,
-	}
+	local function decodeBase64(data)
+		if crypt and type(crypt.base64decode) == "function" then
+			local ok, out = pcall(crypt.base64decode, data)
+			if ok and type(out) == "string" and #out > 0 then
+				return out
+			end
+		end
+		if syn and syn.crypt and syn.crypt.base64 and type(syn.crypt.base64.decode) == "function" then
+			local ok, out = pcall(syn.crypt.base64.decode, data)
+			if ok and type(out) == "string" and #out > 0 then
+				return out
+			end
+		end
 
-	local THEME_LIB = {
-		row = Color3.fromRGB(40, 40, 48),
-		field = Color3.fromRGB(30, 30, 36),
-		accent = GREEN,
-		on = GREEN,
-		off = Color3.fromRGB(60, 60, 72),
-		fill = GREEN,
-		text = WHITE,
-		font = Enum.Font.GothamBold,
-		radius = 4,
-	}
+		local out = {}
+		local acc, bits = 0, 0
+		for i = 1, #data do
+			local b = string.byte(data, i)
+			if b == 61 then
+				break
+			end
+			local val = B64_DEC[b]
+			if val ~= nil then
+				acc = acc * 64 + val
+				bits = bits + 6
+				if bits >= 8 then
+					bits = bits - 8
+					local denom = 2 ^ bits
+					local ch = math.floor(acc / denom)
+					acc = acc - ch * denom
+					table.insert(out, string.char(ch))
+				end
+			end
+		end
+		return table.concat(out)
+	end
 
 	local function new(class, props, parent)
 		local obj = Instance.new(class)
 		for k, v in pairs(props) do
 			obj[k] = v
 		end
-		obj.Parent = parent
+		if parent ~= nil then
+			obj.Parent = parent
+		end
 		return obj
-	end
-
-	local function corner(parent, radius)
-		return new("UICorner", { CornerRadius = UDim.new(0, radius or 6) }, parent)
 	end
 
 	local function isPointer(input)
@@ -3677,19 +3760,53 @@ do
 		return input.UserInputType == mouseType
 	end
 
-	local activeSlide = nil
-	local activeSlideTouch = nil
-	track(UserInputService.InputChanged:Connect(function(input)
-		if activeSlide and matchesPointer(input, activeSlideTouch, Enum.UserInputType.MouseMovement) then
-			activeSlide(input)
+	local function getViewport()
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize
+		if not vp or vp.X <= 0 or vp.Y <= 0 then
+			return Vector2.new(1280, 720)
 		end
-	end))
-	track(UserInputService.InputEnded:Connect(function(input)
-		if activeSlide and matchesPointer(input, activeSlideTouch, Enum.UserInputType.MouseButton1) then
-			activeSlide = nil
-			activeSlideTouch = nil
+		return vp
+	end
+
+	local function calcLayoutMetrics(vp)
+		local isCompact = (vp.X < 760 or vp.Y < 500)
+		local winW, winH, tabW
+
+		if isCompact then
+			winW = math.min(math.clamp(math.floor(vp.X * 0.84), 320, 580), math.max(300, vp.X - 24))
+			winH = math.min(math.clamp(math.floor(vp.Y * 0.88), 220, 440), math.max(200, vp.Y - 24))
+			tabW = (winW < 420) and 96 or (winW < 520) and 112 or 126
+		else
+			winW = math.clamp(math.floor(vp.X * 0.44), 540, 700)
+			winH = math.clamp(math.floor(vp.Y * 0.60), 420, 540)
+			tabW = math.clamp(math.floor(winW * 0.25), 138, 175)
 		end
-	end))
+
+		local compactVert = (winH < 340)
+		local containerLeft = compactVert and (tabW + 22) or (tabW + 26)
+		local containerY = compactVert and 74 or 94
+		local headerShift = 94 - containerY
+
+		local toggleSize = CONFIG.TOGGLE_BTN_SIZE
+		if typeof(toggleSize) ~= "Vector2" then
+			local side = math.clamp(math.floor(math.min(vp.X, vp.Y) * 0.085), 26, 36)
+			toggleSize = Vector2.new(side, side)
+		end
+
+		return {
+			vp = vp,
+			isCompact = isCompact,
+			compactVert = compactVert,
+			winW = winW,
+			winH = winH,
+			tabW = tabW,
+			containerLeft = containerLeft,
+			containerY = containerY,
+			headerShift = headerShift,
+			toggleSize = toggleSize,
+		}
+	end
 
 	function placeGui(gui)
 		local order = { "gethui", "coregui", "playergui" }
@@ -3699,16 +3816,15 @@ do
 
 		for _, kind in ipairs(order) do
 			local ok = pcall(function()
-				if kind == "gethui" then
+				if kind == "gethui" and type(gethui) == "function" then
 					gui.Parent = gethui()
-				elseif kind == "coregui" then
+				elseif kind == "coregui" and CoreGui then
 					gui.Parent = CoreGui
-				else
+				elseif kind == "playergui" then
 					gui.Parent = playerGui
 				end
 			end)
 			if ok and gui.Parent then
-				print("[Hub] GUI đặt trong: " .. kind)
 				return true
 			end
 		end
@@ -3716,1165 +3832,814 @@ do
 		return false
 	end
 
-	function styleGui(gui)
-		if not gui then
-			return
-		end
-
-		for _, d in ipairs(gui:GetDescendants()) do
-			if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
-				if d.Name == "SearchBox" then
-				elseif d.Name == "PageButton" then
-					d.Font = Enum.Font.Gotham
-					d.TextColor3 = WHITE
-					d.TextSize = 14
-				elseif d.Name == "HubSection" then
-					d.Font = Enum.Font.Gotham
-					d.TextColor3 = WHITE
-				elseif d:GetAttribute("HubPlain") then
-					d.Font = Enum.Font.Gotham
-					d.TextColor3 = WHITE
-				else
-					d.Font = Enum.Font.GothamBold
-					d.TextColor3 = WHITE
-				end
-			end
-		end
-	end
-
-	local function installScaler(frame)
-		local gui = frame:FindFirstAncestorOfClass("ScreenGui")
-		local parent = frame.Parent
-		if not gui or not parent then
-			return
-		end
-
-		local last = Vector2.zero
-		for _ = 1, 10 do
-			task.wait(0.03)
-			local a = frame.AbsoluteSize
-			if a.X > 0 and a == last then
-				break
-			end
-			last = a
-		end
-
-		local base = frame.AbsoluteSize
-		if base.X <= 0 or base.Y <= 0 then
-			return
-		end
-
-		local topLeft = frame.AbsolutePosition - parent.AbsolutePosition
-		frame.AnchorPoint = Vector2.new(0, 0)
-		frame.Size = UDim2.fromOffset(base.X, base.Y)
-		frame.Position = UDim2.fromOffset(topLeft.X, topLeft.Y)
-
-		local uiScale = new("UIScale", { Name = "HubScale", Scale = 1 }, frame)
-
-		local function viewport()
-			local v = gui.AbsoluteSize
-			if v.X <= 0 or v.Y <= 0 then
-				local cam = workspace.CurrentCamera
-				v = cam and cam.ViewportSize or Vector2.new(640, 302)
-			end
-			return v
-		end
-
-		local function limits()
-			local vp = viewport()
-			local fit = math.min(vp.X * 0.96 / base.X, vp.Y * 0.96 / base.Y)
-			local minS = math.min(0.35, fit)
-			local maxS = math.max(minS, math.min(fit, 2.2))
-			return minS, maxS, fit
-		end
-
-		local function clampPos()
-			local vp = viewport()
-			local w, h = base.X * uiScale.Scale, base.Y * uiScale.Scale
-			local pos = frame.Position
-			local x = math.clamp(pos.X.Offset, 0, math.max(0, vp.X - w))
-			local y = math.clamp(pos.Y.Offset, 0, math.max(0, vp.Y - h))
-			frame.Position = UDim2.fromOffset(x, y)
-		end
-
-		local minS, maxS, fit = limits()
-		local vp0 = viewport()
-		uiScale.Scale = math.clamp(math.min(math.max(vp0.Y / 1080, 1), fit), minS, maxS)
-		frame.Position = UDim2.fromOffset(
-			math.max(0, (vp0.X - base.X * uiScale.Scale) / 2),
-			math.max(0, (vp0.Y - base.Y * uiScale.Scale) / 2)
-		)
-
-		local handles = {}
-		local function makeHandle(isLeft)
-			local h = new("TextButton", {
-				Name = isLeft and "HubResizeLeft" or "HubResizeRight",
-				AnchorPoint = Vector2.new(isLeft and 0 or 1, 1),
-				Position = UDim2.new(isLeft and 0 or 1, 0, 1, 0),
-				Size = UDim2.fromOffset(22, 22),
-				BackgroundTransparency = 1,
-				BorderSizePixel = 0,
-				AutoButtonColor = false,
-				Text = "",
-				ZIndex = 100,
-			}, frame)
-			table.insert(handles, h)
-
-			local dragging = false
-			local dragTouch = nil
-			local startMouse, startScale, startX = nil, 1, 0
-
-			h.InputBegan:Connect(function(input)
-				if isPointer(input) then
-					dragging = true
-					dragTouch = (input.UserInputType == Enum.UserInputType.Touch) and input or nil
-					startMouse = input.Position
-					startScale = uiScale.Scale
-					startX = frame.Position.X.Offset
-				end
-			end)
-
-			track(UserInputService.InputChanged:Connect(function(input)
-				if dragging and matchesPointer(input, dragTouch, Enum.UserInputType.MouseMovement) then
-					local dx = input.Position.X - startMouse.X
-					local dy = input.Position.Y - startMouse.Y
-					local w, hgt = base.X * startScale, base.Y * startScale
-					local tw = isLeft and (w - dx) or (w + dx)
-					local th = hgt + dy
-
-					local lo, hi = limits()
-					local s = math.clamp(math.max(tw / base.X, th / base.Y), lo, hi)
-					uiScale.Scale = s
-
-					if isLeft then
-						frame.Position = UDim2.fromOffset(startX + (w - base.X * s), frame.Position.Y.Offset)
-					end
-					clampPos()
-				end
-			end))
-
-			track(UserInputService.InputEnded:Connect(function(input)
-				if dragging and matchesPointer(input, dragTouch, Enum.UserInputType.MouseButton1) then
-					dragging = false
-					dragTouch = nil
-				end
-			end))
-		end
-
-		makeHandle(true)
-		makeHandle(false)
-
-		local function syncHandles()
-			local full = frame.Size.Y.Offset >= base.Y - 2
-			for _, h in ipairs(handles) do
-				h.Visible = full
-			end
-		end
-		track(frame:GetPropertyChangedSignal("Size"):Connect(syncHandles))
-
-		track(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
-			local lo, hi = limits()
-			uiScale.Scale = math.clamp(uiScale.Scale, lo, hi)
-			clampPos()
-		end))
-
-		print(string.format("[Hub] GUI: màn hình %dx%d, tỉ lệ GUI %.2f (giới hạn %.2f - %.2f)", vp0.X, vp0.Y, uiScale.Scale, minS, maxS))
-	end
-
-	local function makeKit(env)
-		local theme = env.theme
-		local kit = {}
-
-		function kit.row(height)
-			local r = Instance.new(env.rowClass)
-			r.Name = "HubRow"
-			r.Size = UDim2.new(1, env.width, 0, height)
-			r.BackgroundColor3 = theme.row
-			r.BorderSizePixel = 0
-			if env.rowClass == "TextButton" then
-				r.AutoButtonColor = false
-				r.Text = ""
-			end
-			if env.nextOrder then
-				r.LayoutOrder = env.nextOrder()
-			end
-			corner(r, theme.radius)
-			r.Parent = env.parent
-			return r
-		end
-
-		function kit.text(parent, text, rightPad)
-			return new("TextLabel", {
-				Position = UDim2.fromOffset(8, 0),
-				Size = UDim2.new(1, -(8 + (rightPad or 8)), 1, 0),
-				BackgroundTransparency = 1,
-				Font = theme.font,
-				TextSize = 12,
-				TextColor3 = theme.text,
-				TextXAlignment = Enum.TextXAlignment.Left,
-				TextTruncate = Enum.TextTruncate.AtEnd,
-				Text = text,
-			}, parent)
-		end
-
-		function kit.section(text)
-			local l = Instance.new("TextLabel")
-			l.Name = "HubSection"
-			l.Size = UDim2.new(1, env.width, 0, 26)
-			l.BackgroundColor3 = GREEN
-			l.BackgroundTransparency = 0.5
-			l.BorderSizePixel = 0
-			l.Font = Enum.Font.Gotham
-			l.TextSize = 13
-			l.TextColor3 = WHITE
-			l.TextXAlignment = Enum.TextXAlignment.Left
-			l.Text = text
-			if env.nextOrder then
-				l.LayoutOrder = env.nextOrder()
-			end
-			new("UIPadding", { PaddingLeft = UDim.new(0, 8) }, l)
-			corner(l, 4)
-			l.Parent = env.parent
-		end
-
-		function kit.bigText(text, size, height)
-			local r = kit.row(height or 40)
-			local l = new("TextLabel", {
-				Size = UDim2.new(1, -16, 1, 0),
-				Position = UDim2.fromOffset(8, 0),
-				BackgroundTransparency = 1,
-				Font = theme.font,
-				TextSize = size or 16,
-				TextColor3 = theme.text,
-				TextWrapped = true,
-				RichText = true,
-				TextXAlignment = Enum.TextXAlignment.Center,
-				Text = text,
-			}, r)
-			return {
-				row = r,
-				set = function(txt)
-					l.Text = txt
-				end,
-			}
-		end
-
-		function kit.bigButton(text, size, height, cb)
-			local b = new("TextButton", {
-				Name = "HubBigButton",
-				Size = UDim2.new(1, env.width, 0, height or 38),
-				BackgroundColor3 = theme.accent,
-				BorderSizePixel = 0,
-				AutoButtonColor = true,
-				Active = true,
-				ZIndex = 3,
-				Font = theme.font,
-				TextSize = size or 16,
-				TextColor3 = theme.text,
-				Text = text,
-			}, nil)
-			if env.nextOrder then
-				b.LayoutOrder = env.nextOrder()
-			end
-			corner(b, theme.radius)
-			b.Parent = env.parent
-
-			bindTap(b, function()
-				env.closeDropdowns()
-				task.spawn(cb)
-			end)
-
-			return {
-				row = b,
-				set = function(txt)
-					b.Text = txt
-				end,
-			}
-		end
-
-		function kit.input(title, cb)
-			local r = kit.row(30)
-			kit.text(r, title, 100)
-
-			local box = new("TextBox", {
-				Position = UDim2.new(1, -92, 0.5, -10),
-				Size = UDim2.fromOffset(84, 20),
-				BackgroundColor3 = theme.field,
-				BorderSizePixel = 0,
-				Font = theme.font,
-				TextSize = 12,
-				TextColor3 = theme.text,
-				PlaceholderText = "0",
-				Text = "",
-				ClearTextOnFocus = false,
-			}, r)
-			corner(box, 4)
-
-			box.Focused:Connect(function()
-				env.closeDropdowns()
-			end)
-			box.FocusLost:Connect(function()
-				if box.Text ~= "" then
-					task.spawn(cb, box.Text)
-				end
-			end)
-		end
-
-		function kit.slider(title, min, max, default, step, cb, typeMax)
-			step = step or 1
-			typeMax = typeMax or max
-
-			local r = kit.row(50)
-			local name = kit.text(r, title, 90)
-			name.Size = UDim2.new(1, -98, 0, 28)
-
-			local box = new("TextBox", {
-				Position = UDim2.new(1, -72, 0, 5),
-				Size = UDim2.fromOffset(64, 20),
-				BackgroundColor3 = theme.field,
-				BorderSizePixel = 0,
-				Font = theme.font,
-				TextSize = 12,
-				TextColor3 = theme.text,
-				Text = "",
-				ClearTextOnFocus = false,
-			}, r)
-			corner(box, 4)
-
-			local bar = new("Frame", {
-				Position = UDim2.new(0, 12, 0, 38),
-				Size = UDim2.new(1, -24, 0, 6),
-				BackgroundColor3 = theme.off,
-				BorderSizePixel = 0,
-			}, r)
-			corner(bar, 3)
-
-			local fill = new("Frame", {
-				Size = UDim2.fromScale(0, 1),
-				BackgroundColor3 = theme.fill,
-				BorderSizePixel = 0,
-			}, bar)
-			corner(fill, 3)
-
-			local knob = new("Frame", {
-				AnchorPoint = Vector2.new(0.5, 0.5),
-				Size = UDim2.fromOffset(16, 16),
-				Position = UDim2.new(0, 0, 0.5, 0),
-				BackgroundColor3 = Color3.new(1, 1, 1),
-				BorderSizePixel = 0,
-				ZIndex = 2,
-			}, bar)
-			corner(knob, 8)
-
-			local value = default
-
-			local function render()
-				local alpha = math.clamp((value - min) / (max - min), 0, 1)
-				fill.Size = UDim2.fromScale(alpha, 1)
-				knob.Position = UDim2.new(alpha, 0, 0.5, 0)
-				box.Text = fmtNumber(value)
-			end
-
-			local function setValue(v, fire)
-				v = math.floor(v / step + 0.5) * step
-				v = math.floor(v * 100 + 0.5) / 100
-				value = v
-				render()
-				if fire then
-					cb(value)
-				end
-			end
-			render()
-
-			local function fromInput(input)
-				local alpha = math.clamp((input.Position.X - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
-				setValue(min + alpha * (max - min), true)
-			end
-
-			local hit = new("TextButton", {
-				Position = UDim2.new(0, 0, 0, 28),
-				Size = UDim2.new(1, 0, 0, 22),
-				BackgroundTransparency = 1,
-				Text = "",
-				Active = true,
-				ZIndex = 5,
-			}, r)
-			hit.InputBegan:Connect(function(input)
-				if isPointer(input) then
-					env.closeDropdowns()
-					activeSlide = fromInput
-					activeSlideTouch = (input.UserInputType == Enum.UserInputType.Touch) and input or nil
-					fromInput(input)
-				end
-			end)
-
-			box.Focused:Connect(function()
-				env.closeDropdowns()
-			end)
-			box.FocusLost:Connect(function()
-				local n = parseDecimal(box.Text)
-				if n then
-					setValue(math.clamp(n, min, typeMax), true)
-				else
-					render()
-				end
-			end)
-
-			return {
-				row = r,
-				set = function(v)
-					setValue(v, false)
-				end,
-			}
-		end
-
-		function kit.dropdown(title, options, default, cb)
-			local holder = new("Frame", {
-				Name = "HubHolder",
-				Size = UDim2.new(1, env.width, 0, 0),
-				AutomaticSize = Enum.AutomaticSize.Y,
-				BackgroundTransparency = 1,
-			}, nil)
-			if env.nextOrder then
-				holder.LayoutOrder = env.nextOrder()
-			end
-			new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
-			holder.Parent = env.parent
-
-			local header = new("TextButton", {
-				Size = UDim2.new(1, 0, 0, 30),
-				BackgroundColor3 = theme.row,
-				BorderSizePixel = 0,
-				AutoButtonColor = false,
-				Text = "",
-				Active = true,
-				ZIndex = 3,
-				LayoutOrder = 1,
-			}, holder)
-			corner(header, theme.radius)
-
-			local headerText = kit.text(header, "", 36)
-
-			local arrow = new("TextLabel", {
-				AnchorPoint = Vector2.new(0.5, 0.5),
-				Position = UDim2.new(1, -16, 0.5, 0),
-				Size = UDim2.fromOffset(16, 16),
-				BackgroundTransparency = 1,
-				Font = Enum.Font.GothamBold,
-				TextSize = 14,
-				TextColor3 = theme.text,
-				Text = ">",
-			}, header)
-
-			local list = new("Frame", {
-				Size = UDim2.new(1, 0, 0, 0),
-				AutomaticSize = Enum.AutomaticSize.Y,
-				BackgroundTransparency = 1,
-				Visible = false,
-				LayoutOrder = 2,
-			}, holder)
-			new("UIListLayout", {
-				Padding = UDim.new(0, 2),
-				SortOrder = Enum.SortOrder.LayoutOrder,
-				HorizontalAlignment = Enum.HorizontalAlignment.Right,
-			}, list)
-
-			local selected = default
-			local isOpen = false
-			local dd = {}
-
-			local function renderHeader()
-				headerText.Text = title .. ": " .. tostring(selected)
-			end
-			renderHeader()
-
-			function dd.close()
-				if isOpen then
-					isOpen = false
-					list.Visible = false
-					arrow.Rotation = 0
-				end
-			end
-
-			bindTap(header, function()
-				if isOpen then
-					dd.close()
-				else
-					env.closeDropdowns(dd)
-					isOpen = true
-					list.Visible = true
-					arrow.Rotation = 90
-				end
-			end)
-
-			for i, opt in ipairs(options) do
-				local ob = new("TextButton", {
-					Size = UDim2.new(1, -14, 0, 26),
-					BackgroundColor3 = theme.field,
-					BorderSizePixel = 0,
-					AutoButtonColor = true,
-					Active = true,
-					ZIndex = 3,
-					Font = theme.font,
-					TextSize = 12,
-					TextColor3 = theme.text,
-					TextXAlignment = Enum.TextXAlignment.Left,
-					Text = "  " .. (opt.label or opt.value),
-					LayoutOrder = i,
-				}, list)
-				corner(ob, 5)
-				bindTap(ob, function()
-					selected = opt.value
-					renderHeader()
-					dd.close()
-					cb(opt.value)
-				end)
-			end
-
-			env.addDropdown(dd)
-			return dd
-		end
-
-		return kit
-	end
-
-	function makeNullUi()
-		local stub = { set = function() end }
-		local tab = setmetatable({}, {
-			__index = function()
-				return function()
-					return stub
-				end
-			end,
-		})
-
-		return {
-			gui = nil,
-			tab = function()
-				return tab
-			end,
-		}
-	end
-
-	function makeFallbackUi()
-		local gui = new("ScreenGui", {
-			Name = "WAzuzuHub",
-			ResetOnSpawn = false,
-			DisplayOrder = 999,
-			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-		}, nil)
-
-		if not placeGui(gui) then
-			error("không đặt được GUI vào gethui / CoreGui / PlayerGui")
-		end
-
-		local fullW, fullH = 460, 260
-		local main = new("Frame", {
-			Name = "Main",
-			Size = UDim2.fromOffset(fullW, fullH),
-			Position = UDim2.new(0.5, -fullW / 2, 0.5, -fullH / 2),
-			BackgroundColor3 = Color3.fromRGB(26, 26, 32),
-			BorderSizePixel = 0,
-			Active = true,
-			ClipsDescendants = true,
-		}, gui)
-		corner(main, 8)
-
-		local titleBar = new("TextLabel", {
-			Size = UDim2.new(1, 0, 0, 28),
-			BackgroundColor3 = THEME_NATIVE.accent,
-			BorderSizePixel = 0,
-			Active = true,
-			ZIndex = 2,
-			Font = Enum.Font.GothamBold,
-			TextSize = 13,
-			TextColor3 = THEME_NATIVE.text,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Text = "  " .. CONFIG.HUB_NAME,
-		}, main)
-
-		local minBtn = new("TextButton", {
-			Size = UDim2.fromOffset(28, 28),
-			Position = UDim2.new(1, -28, 0, 0),
-			BackgroundTransparency = 1,
-			Active = true,
-			ZIndex = 5,
-			Font = Enum.Font.GothamBold,
-			TextSize = 16,
-			TextColor3 = THEME_NATIVE.text,
-			Text = "-",
-		}, titleBar)
-
-		local body = new("Frame", {
-			Position = UDim2.fromOffset(0, 28),
-			Size = UDim2.new(1, 0, 1, -28),
-			BackgroundTransparency = 1,
-			Active = false,
-		}, main)
-
-		local side = new("ScrollingFrame", {
-			Size = UDim2.new(0, 104, 1, 0),
-			BackgroundColor3 = Color3.fromRGB(20, 20, 25),
-			BorderSizePixel = 0,
-			Active = true,
-			ZIndex = 2,
-			ScrollBarThickness = 2,
-			ScrollingDirection = Enum.ScrollingDirection.Y,
-			CanvasSize = UDim2.fromOffset(0, 0),
-			AutomaticCanvasSize = Enum.AutomaticSize.Y,
-		}, body)
-		new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, side)
-		new("UIPadding", {
-			PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4),
-		}, side)
-
-		local content = new("Frame", {
-			Position = UDim2.fromOffset(108, 0),
-			Size = UDim2.new(1, -108, 1, 0),
-			BackgroundTransparency = 1,
-			Active = false,
-			ZIndex = 2,
-		}, body)
-
-		local dragging, dragTouch, dragStart, startPos = false, nil, nil, nil
-		titleBar.InputBegan:Connect(function(input)
-			if isPointer(input) then
-				local p = input.Position
-				local mp, ms = minBtn.AbsolutePosition, minBtn.AbsoluteSize
-				if p.X >= mp.X and p.X <= mp.X + ms.X and p.Y >= mp.Y and p.Y <= mp.Y + ms.Y then
-					return
-				end
-				dragging = true
-				dragTouch = (input.UserInputType == Enum.UserInputType.Touch) and input or nil
-				dragStart = input.Position
-				startPos = main.Position
-			end
-		end)
-		track(UserInputService.InputChanged:Connect(function(input)
-			if dragging and matchesPointer(input, dragTouch, Enum.UserInputType.MouseMovement) then
-				local delta = input.Position - dragStart
-				main.Position = UDim2.new(
-					startPos.X.Scale, startPos.X.Offset + delta.X,
-					startPos.Y.Scale, startPos.Y.Offset + delta.Y
-				)
-			end
-		end))
-		track(UserInputService.InputEnded:Connect(function(input)
-			if dragging and matchesPointer(input, dragTouch, Enum.UserInputType.MouseButton1) then
-				dragging = false
-				dragTouch = nil
-			end
-		end))
-
-		local collapsed = false
-		bindTap(minBtn, function()
-			collapsed = not collapsed
-			body.Visible = not collapsed
-			main.Size = collapsed and UDim2.fromOffset(fullW, 28) or UDim2.fromOffset(fullW, fullH)
-		end)
-
-		track(UserInputService.InputBegan:Connect(function(input, processed)
-			if not processed and input.KeyCode == Enum.KeyCode.RightShift then
-				main.Visible = not main.Visible
-			end
-		end))
-
-		local tabs = {}
-		local allDropdowns = {}
-
-		local function closeDropdowns(except)
-			for _, dd in ipairs(allDropdowns) do
-				if dd ~= except then
-					dd.close()
-				end
-			end
-		end
-
-		local function selectTab(t)
-			closeDropdowns()
-			for _, other in ipairs(tabs) do
-				local active = (other == t)
-				other.page.Visible = active
-				if active then
-					other.page.CanvasPosition = Vector2.zero
-				end
-				other.button.BackgroundColor3 = active and THEME_NATIVE.accent or THEME_NATIVE.row
-			end
-		end
-
-		local ui = { gui = gui }
-		task.spawn(installScaler, main)
-
-		function ui.tab(name)
-			local t = {}
-
-			local button = new("TextButton", {
-				Name = "PageButton",
-				Size = UDim2.new(1, 0, 0, 28),
-				BackgroundColor3 = THEME_NATIVE.row,
-				BorderSizePixel = 0,
-				Active = true,
-				ZIndex = 3,
-				Font = Enum.Font.Gotham,
-				TextSize = 13,
-				TextColor3 = THEME_NATIVE.text,
-				Text = name,
-				AutoButtonColor = false,
-				LayoutOrder = #tabs + 1,
-			}, side)
-			corner(button, 6)
-
-			local page = new("ScrollingFrame", {
-				Name = "Page_" .. name,
-				Size = UDim2.new(1, 0, 1, 0),
-				BackgroundTransparency = 1,
-				BorderSizePixel = 0,
-				Active = true,
-				ZIndex = 2,
-				ScrollBarThickness = 4,
-				ScrollingDirection = Enum.ScrollingDirection.Y,
-				CanvasSize = UDim2.fromOffset(0, 0),
-				AutomaticCanvasSize = Enum.AutomaticSize.Y,
-				Visible = false,
-			}, content)
-			new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, page)
-			new("UIPadding", {
-				PaddingTop = UDim.new(0, 6), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 8),
-			}, page)
-
-			t.page = page
-			t.button = button
-			table.insert(tabs, t)
-			bindTap(button, function()
-				selectTab(t)
-			end)
-			if #tabs == 1 then
-				selectTab(t)
-			end
-
-			local order = 0
-			local function nextOrder()
-				order = order + 1
-				return order
-			end
-
-			local kit = makeKit({
-				parent = page,
-				rowClass = "Frame",
-				theme = THEME_NATIVE,
-				width = -10,
-				nextOrder = nextOrder,
-				closeDropdowns = closeDropdowns,
-				addDropdown = function(dd)
-					table.insert(allDropdowns, dd)
-				end,
-			})
-
-			t.section = kit.section
-			t.input = kit.input
-			t.slider = kit.slider
-			t.dropdown = kit.dropdown
-			t.info = kit.bigText
-			t.bigButton = kit.bigButton
-
-			function t.label(text, rich, noBg, plain)
-				local r = kit.row(28)
-				if noBg then
-					r.BackgroundTransparency = 1
-				end
-				local l = kit.text(r, text)
-				l.RichText = rich == true
-				if plain then
-					l:SetAttribute("HubPlain", true)
-				end
-				return {
-					row = r,
-					set = function(txt)
-						l.Text = txt
-					end,
-				}
-			end
-
-			function t.toggle(title, default, cb, noBg)
-				local r = kit.row(30)
-				if noBg then
-					r.BackgroundTransparency = 1
-				end
-				kit.text(r, title, 64)
-
-				local sw = new("Frame", {
-					Size = UDim2.fromOffset(38, 18),
-					Position = UDim2.new(1, -46, 0.5, -9),
-					BackgroundColor3 = THEME_NATIVE.off,
-					BorderSizePixel = 0,
-				}, r)
-				corner(sw, 9)
-				local knob = new("Frame", {
-					Size = UDim2.fromOffset(14, 14),
-					Position = UDim2.fromOffset(2, 2),
-					BackgroundColor3 = THEME_NATIVE.text,
-					BorderSizePixel = 0,
-				}, sw)
-				corner(knob, 7)
-
-				local on = false
-				local function set(v)
-					on = v
-					sw.BackgroundColor3 = on and THEME_NATIVE.on or THEME_NATIVE.off
-					knob.Position = on and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2)
-					cb(on)
-				end
-
-				local hit = new("TextButton", {
-					Size = UDim2.fromScale(1, 1),
-					BackgroundTransparency = 1,
-					Text = "",
-					Active = true,
-					ZIndex = 5,
-				}, r)
-				bindTap(hit, function()
-					closeDropdowns()
-					set(not on)
-				end)
-
-				if default then
-					set(true)
-				end
-			end
-
-			function t.button(title, cb)
-				local b = new("TextButton", {
-					Size = UDim2.new(1, -10, 0, 28),
-					BackgroundColor3 = THEME_NATIVE.accent,
-					BorderSizePixel = 0,
-					Active = true,
-					ZIndex = 3,
-					Font = Enum.Font.GothamBold,
-					TextSize = 12,
-					TextColor3 = THEME_NATIVE.text,
-					Text = title,
-					LayoutOrder = nextOrder(),
-				}, page)
-				corner(b, 6)
-				bindTap(b, function()
-					closeDropdowns()
-					task.spawn(cb)
-				end)
-			end
-
-			return t
-		end
-
-		return ui
-	end
-
-	local LIBRARY_URL = "https://raw.githubusercontent.com/DarkNetworks/VanisUI/main/Source.lua"
+	local LIBRARY_URL = "https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"
+
+	local TAB_ICONS = {
+		Info = "info",
+		Status = "activity",
+		Event = "gift",
+		Farm = "swords",
+		Settings = "settings",
+		Stats = "bar-chart-2",
+		Item = "package",
+		Fruit = "apple",
+		Shop = "shopping-cart",
+		Teleport = "map-pin",
+		Misc = "wrench",
+	}
 
 	function loadLibrary()
-		local required = {
-			{ "hookfunction", hookfunction or hook_function or detour_function },
-			{ "getnamecallmethod", getnamecallmethod or get_namecall_method },
-			{ "checkcaller", checkcaller or check_caller },
-			{ "getconnections", getconnections or get_connections },
-			{ "request", request or http_request or (syn and syn.request) or (http and http.request) },
-		}
-		local missing = {}
-		for _, item in ipairs(required) do
-			if not item[2] then
-				table.insert(missing, item[1])
-			end
-		end
-		if #missing > 0 then
-			return nil, "executor thiếu: " .. table.concat(missing, ", ")
-		end
-		if not CoreGui then
-			return nil, "không truy cập được CoreGui"
+		if type(loadstring) ~= "function" then
+			return nil, "executor thiếu loadstring"
 		end
 
 		local ok, body = pcall(function()
 			return game:HttpGet(LIBRARY_URL)
 		end)
 		if not ok or type(body) ~= "string" or body == "" then
-			return nil, "không tải được thư viện: " .. tostring(body)
-		end
-
-		local marker = "local UpdateToggle = {}"
-		local s, e = string.find(body, marker, 1, true)
-		if s then
-			body = string.sub(body, 1, e) .. " local f = false" .. string.sub(body, e + 1)
+			return nil, "không tải được Fluent UI: " .. tostring(body)
 		end
 
 		local fn, err = loadstring(body)
 		if not fn then
-			return nil, "thư viện lỗi cú pháp: " .. tostring(err)
+			return nil, "Fluent UI lỗi cú pháp: " .. tostring(err)
 		end
 
 		local okRun, library = pcall(fn)
-		if not okRun or type(library) ~= "table" then
-			return nil, "thư viện báo lỗi khi chạy: " .. tostring(library)
+		if not okRun or type(library) ~= "table" or type(library.CreateWindow) ~= "function" then
+			return nil, "Fluent UI báo lỗi khi chạy: " .. tostring(library)
 		end
 
 		return library, nil
 	end
 
-	local function fireButton(btn)
-		local fired = false
-		if getconnections then
-			pcall(function()
-				for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
-					c:Fire()
-					fired = true
-				end
-			end)
+	local function roundingForStep(step)
+		if not step or step >= 1 then
+			return 0
 		end
-		if not fired and firesignal then
-			pcall(firesignal, btn.MouseButton1Click)
-		end
+		local s = fmtNumber(step)
+		local dot = string.find(s, ".", 1, true)
+		return dot and (#s - dot) or 0
 	end
 
-	local function installMinimize(windowFrame)
-		local titleBar = windowFrame:FindFirstChild("TitleBar")
-		local btn = titleBar and titleBar:FindFirstChild("Minimize")
-		if not btn then
-			return
-		end
-
-		local fullSize = windowFrame.Size
-		windowFrame.ClipsDescendants = true
-
-		if getconnections then
-			pcall(function()
-				for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
-					c:Disable()
-				end
-			end)
-		end
-
-		local minimized = false
-		local hidden = {}
-
-		btn.MouseButton1Click:Connect(function()
-			minimized = not minimized
-
-			if minimized then
-				fullSize = windowFrame.Size
-				hidden = {}
-				for _, c in ipairs(windowFrame:GetChildren()) do
-					if c.Name == "Tabs" or (c.Name == "Page" and c:IsA("ScrollingFrame")) then
-						if c.Visible then
-							table.insert(hidden, c)
-						end
-						c.Visible = false
-					end
-				end
-				TweenService:Create(windowFrame, TweenInfo.new(0.25), {
-					Size = UDim2.new(fullSize.X.Scale, fullSize.X.Offset, 0, 32),
-				}):Play()
-			else
-				TweenService:Create(windowFrame, TweenInfo.new(0.25), { Size = fullSize }):Play()
-				task.delay(0.27, function()
-					if not minimized then
-						for _, c in ipairs(hidden) do
-							c.Visible = true
-						end
-					end
-				end)
+	local function resolveToggleImage()
+		local rawId = tostring(CONFIG.TOGGLE_IMAGE_ID or ""):gsub("%s+", "")
+		if rawId ~= "" then
+			if string.match(rawId, "^%d+$") then
+				return "rbxassetid://" .. rawId
 			end
-		end)
-	end
-
-	local function guiRoots()
-		local roots = {}
-		if gethui then
-			pcall(function()
-				table.insert(roots, gethui())
-			end)
-		end
-		if CoreGui then
-			table.insert(roots, CoreGui)
-		end
-		table.insert(roots, playerGui)
-		return roots
-	end
-
-	function makeLibraryUi(library)
-		local window = library:CreateWindow(CONFIG.HUB_NAME, "v1")
-		local tab = window:CreateTab("Menu")
-
-		local allDropdowns = {}
-		local function closeDropdowns(except)
-			for _, dd in ipairs(allDropdowns) do
-				if dd ~= except then
-					dd.close()
-				end
-			end
+			return rawId
 		end
 
-		local ui = { gui = nil, firstButton = nil }
-		local minimizeInstalled = false
-
-		local function findContainer(page)
-			local marker = "hub_" .. tostring(math.random(1, 1000000000)) .. tostring(os.clock())
-			page:CreateLabel(marker)
-
-			for _, root in ipairs(guiRoots()) do
-				local ok, list = pcall(function()
-					return root:GetDescendants()
-				end)
-				if ok then
-					for _, d in ipairs(list) do
-						if d.Name == "LabelContent" and d:IsA("TextLabel") and d.Text == marker then
-							local labelFrame = d.Parent
-							local container = labelFrame.Parent
-							labelFrame:Destroy()
-							return container
-						end
-					end
-				end
-			end
+		local assetFn = getcustomasset or getsynasset or (syn and syn.getsynasset)
+		if type(assetFn) ~= "function" then
 			return nil
 		end
 
+		local file = CONFIG.TOGGLE_IMAGE_FILE
+		if type(file) ~= "string" or file == "" then
+			return nil
+		end
+
+		local url = tostring(CONFIG.TOGGLE_IMAGE_URL or ""):gsub("%s+", "")
+		if url ~= "" and type(writefile) == "function" then
+			local okGet, data = pcall(function()
+				return game:HttpGet(url)
+			end)
+			if okGet and type(data) == "string" and #data > 0 then
+				pcall(writefile, file, data)
+				local okAsset, asset = pcall(assetFn, file)
+				if okAsset and asset then
+					return asset
+				end
+			end
+		end
+
+		if type(writefile) == "function" and EMBEDDED_LOGO_B64 ~= "" then
+			local okRaw, rawBytes = pcall(decodeBase64, EMBEDDED_LOGO_B64)
+			if okRaw and type(rawBytes) == "string" and #rawBytes > 0 then
+				local needWrite = true
+				if type(isfile) == "function" and isfile(file) and type(readfile) == "function" then
+					local okRead, existing = pcall(readfile, file)
+					if okRead and type(existing) == "string" and #existing == #rawBytes then
+						needWrite = false
+					end
+				end
+				if needWrite then
+					pcall(writefile, file, rawBytes)
+				end
+			end
+		end
+
+		if type(isfile) ~= "function" or isfile(file) then
+			local ok, asset = pcall(assetFn, file)
+			if ok and asset then
+				return asset
+			end
+		end
+
+		return nil
+	end
+
+	local function installFluentFloatingButton(window)
+		local toggleGui = new("ScreenGui", {
+			Name = "WAzuzuToggleGui",
+			IgnoreGuiInset = true,
+			ResetOnSpawn = false,
+			DisplayOrder = 1000,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		})
+		if not placeGui(toggleGui) then
+			toggleGui:Destroy()
+			return nil
+		end
+
+		local metrics = calcLayoutMetrics(getViewport())
+		local okInset, topLeft = pcall(function()
+			return GuiService:GetGuiInset()
+		end)
+		local insetX = (okInset and topLeft and topLeft.X) or 0
+		local insetY = (okInset and topLeft and topLeft.Y) or 0
+		local startX = math.max(12, math.floor(insetX) + 14)
+		local startY = (insetY > 0) and (math.floor(insetY) + 6) or 46
+
+		local img = resolveToggleImage()
+		local sz = metrics.toggleSize
+		local btn = new("ImageButton", {
+			Name = "HubToggleBtn",
+			Position = UDim2.fromOffset(startX, startY),
+			Size = UDim2.fromOffset(sz.X, sz.Y),
+			BackgroundColor3 = Color3.fromRGB(35, 145, 225),
+			BackgroundTransparency = img and 1 or 0.05,
+			BorderSizePixel = 0,
+			AutoButtonColor = true,
+			Active = true,
+			ZIndex = 10,
+			Image = img or "",
+			ScaleType = Enum.ScaleType.Stretch,
+		}, toggleGui)
+
+		if not img then
+			new("TextLabel", {
+				Size = UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				Font = Enum.Font.GothamBlack,
+				TextSize = math.max(10, math.floor(sz.Y * 0.5)),
+				TextColor3 = WHITE,
+				TextStrokeTransparency = 0.2,
+				Text = "W",
+				ZIndex = 11,
+			}, btn)
+		end
+
+		local function clampToggle(vp)
+			local m = calcLayoutMetrics(vp)
+			local bsz = m.toggleSize
+			btn.Size = UDim2.fromOffset(bsz.X, bsz.Y)
+			local x = math.clamp(btn.Position.X.Offset, 4, math.max(4, vp.X - bsz.X - 4))
+			local y = math.clamp(btn.Position.Y.Offset, 4, math.max(4, vp.Y - bsz.Y - 4))
+			btn.Position = UDim2.fromOffset(x, y)
+		end
+
+		local dragging, dragTouch, dragStart, startPos, moved = false, nil, nil, nil, false
+		btn.InputBegan:Connect(function(input)
+			if isPointer(input) then
+				dragging = true
+				moved = false
+				dragTouch = (input.UserInputType == Enum.UserInputType.Touch) and input or nil
+				dragStart = input.Position
+				startPos = btn.Position
+			end
+		end)
+		track(UserInputService.InputChanged:Connect(function(input)
+			if dragging and matchesPointer(input, dragTouch, Enum.UserInputType.MouseMovement) then
+				local delta = input.Position - dragStart
+				if delta.Magnitude >= 6 then
+					moved = true
+				end
+				if moved then
+					local vp = getViewport()
+					local bw = math.max(btn.AbsoluteSize.X, btn.Size.X.Offset)
+					local bh = math.max(btn.AbsoluteSize.Y, btn.Size.Y.Offset)
+					local x = math.clamp(startPos.X.Offset + delta.X, 4, math.max(4, vp.X - bw - 4))
+					local y = math.clamp(startPos.Y.Offset + delta.Y, 4, math.max(4, vp.Y - bh - 4))
+					btn.Position = UDim2.fromOffset(x, y)
+				end
+			end
+		end))
+		track(UserInputService.InputEnded:Connect(function(input)
+			if dragging and matchesPointer(input, dragTouch, Enum.UserInputType.MouseButton1) then
+				dragging = false
+				dragTouch = nil
+				if not moved then
+					pcall(function()
+						window:Minimize()
+					end)
+				end
+			end
+		end))
+
+		return toggleGui, clampToggle
+	end
+
+	local function syncTabLayout(tab)
+		local cf = tab and tab.ContainerFrame
+		if not cf or not cf.Parent or not cf.Visible then
+			return
+		end
+
+		pcall(function()
+			cf.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		end)
+
+		for _, child in ipairs(cf:GetChildren()) do
+			if child:IsA("Frame") then
+				for _, sub in ipairs(child:GetChildren()) do
+					local lay = sub:IsA("Frame") and sub:FindFirstChildOfClass("UIListLayout")
+					if lay then
+						local h = lay.AbsoluteContentSize.Y
+						if h > 0 then
+							sub.Size = UDim2.new(1, 0, 0, h)
+							child.Size = UDim2.new(1, 0, 0, h + 25)
+						end
+						break
+					end
+				end
+			end
+		end
+
+		local rootLayout = cf:FindFirstChildOfClass("UIListLayout")
+		if rootLayout and rootLayout.AbsoluteContentSize.Y > 0 then
+			cf.CanvasSize = UDim2.new(0, 0, 0, rootLayout.AbsoluteContentSize.Y + 8)
+		end
+	end
+
+	local function bindMobileFallback(btn, onMouseClick, onFallbackTap)
+		if not btn then
+			return
+		end
+		local lastClickAt = 0
+		btn.MouseButton1Click:Connect(function()
+			lastClickAt = os.clock()
+			if onMouseClick then
+				onMouseClick()
+			end
+		end)
+		btn.Activated:Connect(function()
+			task.defer(function()
+				if os.clock() - lastClickAt > 0.14 then
+					onFallbackTap()
+				end
+			end)
+		end)
+	end
+
+	function makeLibraryUi(library)
+		local gui = library.GUI
+		if gui then
+			gui.DisplayOrder = 999
+			gui.ResetOnSpawn = false
+			placeGui(gui)
+		end
+
+		local metrics = calcLayoutMetrics(getViewport())
+		local window = library:CreateWindow({
+			Title = CONFIG.HUB_NAME .. " | " .. CONFIG.DISCORD_URL,
+			SubTitle = "",
+			TabWidth = metrics.tabW,
+			Size = UDim2.fromOffset(metrics.winW, metrics.winH),
+			Acrylic = false,
+			Theme = "Dark",
+			MinimizeKey = Enum.KeyCode.RightShift,
+		})
+
+		-- Thay CanvasGroup ContainerHolder bằng Frame thường để tránh lỗi đen/trống trên Android GPU
+		if window.ContainerHolder and window.ContainerHolder:IsA("CanvasGroup") then
+			local oldHolder = window.ContainerHolder
+			local safeHolder = new("Frame", {
+				Name = "ContainerHolder",
+				Size = oldHolder.Size,
+				Position = oldHolder.Position,
+				BackgroundTransparency = 1,
+				ClipsDescendants = true,
+				ZIndex = 2,
+			}, window.Root)
+			for _, child in ipairs(oldHolder:GetChildren()) do
+				child.Parent = safeHolder
+			end
+			if window.ContainerBackMotor then
+				pcall(function()
+					window.ContainerBackMotor:stop()
+				end)
+				if window.ContainerBackMotor._onStep and window.ContainerBackMotor._onStep._connections then
+					window.ContainerBackMotor._onStep._connections = {}
+				end
+				window.ContainerBackMotor.setGoal = function() end
+				window.ContainerBackMotor.start = function() end
+				window.ContainerBackMotor.step = function() end
+			end
+			window.ContainerHolder = safeHolder
+			oldHolder:Destroy()
+		elseif window.ContainerHolder then
+			window.ContainerHolder.ZIndex = 2
+		end
+
+		local function applyWindowLayout(m)
+			if not window.Root or not window.Root.Parent then
+				return
+			end
+			if not window.Maximized then
+				local size = UDim2.fromOffset(m.winW, m.winH)
+				window.Size = size
+				window.Root.Size = size
+				local cx = math.max(6, math.floor((m.vp.X - m.winW) * 0.5))
+				local cy = math.max(6, math.floor((m.vp.Y - m.winH) * 0.5))
+				window.Root.Position = UDim2.fromOffset(cx, cy)
+			end
+			if window.TabDisplay then
+				if m.compactVert then
+					window.TabDisplay.Position = UDim2.fromOffset(m.containerLeft, 46)
+					window.TabDisplay.Size = UDim2.new(1, -(m.containerLeft + 10), 0, 22)
+					window.TabDisplay.TextSize = 20
+				else
+					window.TabDisplay.Position = UDim2.fromOffset(m.containerLeft, 56)
+					window.TabDisplay.Size = UDim2.new(1, -(m.containerLeft + 10), 0, 28)
+					window.TabDisplay.TextSize = 28
+				end
+			end
+			if window.ContainerHolder then
+				window.ContainerHolder.Position = UDim2.fromOffset(m.containerLeft, m.containerY)
+				window.ContainerHolder.Size = UDim2.new(
+					1,
+					-(m.containerLeft + 6),
+					1,
+					-(m.containerY + 8)
+				)
+			end
+			if window.TitleBar and window.TitleBar.Frame then
+				local tbHolder = window.TitleBar.Frame:FindFirstChildOfClass("Frame")
+				if tbHolder then
+					tbHolder.Size = UDim2.new(1, -124, 1, 0)
+					local titleLbl = tbHolder:FindFirstChildOfClass("TextLabel")
+					if titleLbl then
+						titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
+					end
+				end
+			end
+		end
+
+		if metrics.headerShift ~= 0 and window.ContainerPosMotor then
+			if window.ContainerPosMotor._onStep and window.ContainerPosMotor._onStep._connections then
+				window.ContainerPosMotor._onStep._connections = {}
+			end
+			window.ContainerPosMotor:onStep(function(yPos)
+				if window.ContainerHolder and window.ContainerHolder.Parent then
+					window.ContainerHolder.Position = UDim2.fromOffset(metrics.containerLeft, yPos - metrics.headerShift)
+				end
+			end)
+		end
+
+		applyWindowLayout(metrics)
+
+		-- Đảm bảo các nút trên TitleBar hoạt động tốt trên màn hình cảm ứng
+		if window.TitleBar then
+			for _, btnObj in ipairs({ window.TitleBar.MinButton, window.TitleBar.MaxButton, window.TitleBar.CloseButton }) do
+				if btnObj and btnObj.Frame then
+					btnObj.Frame.ZIndex = 4
+					bindMobileFallback(btnObj.Frame, nil, function()
+						if btnObj.Callback then
+							pcall(btnObj.Callback)
+						end
+					end)
+				end
+			end
+		end
+
+		local toggleGui, clampToggle = installFluentFloatingButton(window)
+
+		local cam = workspace.CurrentCamera
+		if cam then
+			track(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+				local vp = getViewport()
+				metrics = calcLayoutMetrics(vp)
+				applyWindowLayout(metrics)
+				if clampToggle then
+					clampToggle(vp)
+				end
+			end))
+		end
+
+		-- Giới hạn kích thước popup Dropdown trong màn hình
+		local patchedPopups = setmetatable({}, { __mode = "k" })
+		local function patchOpenFrames()
+			if type(library.OpenFrames) ~= "table" then
+				return
+			end
+			for _, popup in ipairs(library.OpenFrames) do
+				if typeof(popup) == "Instance" and not patchedPopups[popup] then
+					patchedPopups[popup] = true
+					local adjusting = false
+					local function clampPopup()
+						if adjusting or not popup.Visible then
+							return
+						end
+						adjusting = true
+						local view = getViewport()
+						local maxH = math.max(110, math.floor(view.Y * 0.72))
+						local w = math.min(popup.Size.X.Offset, math.max(130, view.X - 16))
+						local h = math.min(popup.Size.Y.Offset, maxH)
+						if w ~= popup.Size.X.Offset or h ~= popup.Size.Y.Offset then
+							popup.Size = UDim2.fromOffset(w, h)
+						end
+						local x = math.clamp(popup.Position.X.Offset, 6, math.max(6, view.X - w - 6))
+						local y = math.clamp(popup.Position.Y.Offset, 6, math.max(6, view.Y - h - 6))
+						popup.Position = UDim2.fromOffset(x, y)
+						adjusting = false
+					end
+					track(popup:GetPropertyChangedSignal("Visible"):Connect(function()
+						if popup.Visible then
+							task.defer(clampPopup)
+						end
+					end))
+					track(popup:GetPropertyChangedSignal("Position"):Connect(clampPopup))
+					track(popup:GetPropertyChangedSignal("Size"):Connect(clampPopup))
+				end
+			end
+		end
+
+		local tabEntries = {}
+		local function forceSelectEntry(targetEntry)
+			if not targetEntry or not targetEntry.tab then
+				return
+			end
+			for _, entry in ipairs(tabEntries) do
+				local active = (entry == targetEntry)
+				if entry.tab.SetTransparency then
+					entry.tab.SetTransparency(active and 0.89 or 1)
+				end
+				entry.tab.Selected = active
+				if entry.tab.ContainerFrame then
+					entry.tab.ContainerFrame.Visible = active
+				end
+			end
+			if window.TabDisplay then
+				window.TabDisplay.Text = targetEntry.name
+			end
+			if window.ContainerHolder then
+				window.ContainerHolder.Position = UDim2.fromOffset(metrics.containerLeft, metrics.containerY)
+			end
+			syncTabLayout(targetEntry.tab)
+			task.defer(syncTabLayout, targetEntry.tab)
+		end
+
+		local idCounter = 0
+		local function nextId(prefix)
+			idCounter = idCounter + 1
+			return prefix .. "_" .. tostring(idCounter)
+		end
+
+		local ui = {
+			gui = gui,
+			window = window,
+			syncAll = function()
+				for _, entry in ipairs(tabEntries) do
+					syncTabLayout(entry.tab)
+				end
+			end,
+			selectTab = function(index)
+				local idx = index or 1
+				if idx == 1 then
+					pcall(function()
+						window:SelectTab(1)
+					end)
+				end
+				local entry = tabEntries[idx]
+				if entry then
+					forceSelectEntry(entry)
+				end
+			end,
+			destroy = function()
+				pcall(function()
+					if toggleGui then
+						toggleGui:Destroy()
+					end
+				end)
+				pcall(function()
+					library:Destroy()
+				end)
+			end,
+		}
+
 		function ui.tab(name)
-			local page = tab:CreateFrame(name)
-			local container = findContainer(page)
-			if not container then
-				error("không tìm thấy khung chứa của trang " .. name)
-			end
-
-			local section = container.Parent
-			local pageFrame = section.Parent
-			local windowFrame = pageFrame.Parent
-
-			if not ui.gui then
-				ui.gui = container:FindFirstAncestorOfClass("ScreenGui")
-
-				if ui.gui and CONFIG.GUI_PARENT ~= "auto" then
-					placeGui(ui.gui)
-				end
-			end
-			if not minimizeInstalled then
-				minimizeInstalled = true
-				installMinimize(windowFrame)
-				task.spawn(installScaler, windowFrame)
-
-				local titleBar = windowFrame:FindFirstChild("TitleBar")
-				local underline = titleBar and titleBar:FindFirstChild("TitleUnderline")
-				if underline then
-					for _, c in ipairs(underline:GetChildren()) do
-						if c.Name == "Bar" then
-							c:Destroy()
-						end
-					end
-				end
-			end
-
-			local layout = container:FindFirstChildOfClass("UIListLayout")
-			local function resize()
-				if layout and layout.AbsoluteContentSize.Y > 0 then
-					section.Size = UDim2.new(1, 0, 0, layout.AbsoluteContentSize.Y + 12)
-				end
-			end
-			if layout then
-				layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(resize)
-			end
-			pageFrame:GetPropertyChangedSignal("Visible"):Connect(resize)
-			task.defer(resize)
-
-			local tabsFrame = windowFrame:FindFirstChild("Tabs")
-			if tabsFrame then
-				for _, btn in ipairs(tabsFrame:GetChildren()) do
-					if btn:IsA("TextButton") and btn.Name == "PageButton" and btn.Text == name then
-						btn.Size = UDim2.new(1, -14, 0, 28)
-						btn.MouseButton1Down:Connect(function()
-							closeDropdowns()
-						end)
-						if not ui.firstButton then
-							ui.firstButton = btn
-						end
-					end
-				end
-			end
-
-			local function newestFrame()
-				local last = nil
-				for _, c in ipairs(container:GetChildren()) do
-					if c:IsA("Frame") then
-						last = c
-					end
-				end
-				return last
-			end
-
-			local kit = makeKit({
-				parent = container,
-				rowClass = "TextButton",
-				theme = THEME_LIB,
-				width = 0,
-				closeDropdowns = closeDropdowns,
-				addDropdown = function(dd)
-					table.insert(allDropdowns, dd)
-				end,
+			local tab = window:AddTab({
+				Title = name,
+				Icon = TAB_ICONS[name] or "",
 			})
+			local parent = tab
+			local entry = { index = #tabEntries + 1, name = name, tab = tab }
+			table.insert(tabEntries, entry)
+
+			if tab.ContainerFrame then
+				tab.ContainerFrame:GetPropertyChangedSignal("Visible"):Connect(function()
+					if tab.ContainerFrame.Visible then
+						syncTabLayout(tab)
+						task.defer(syncTabLayout, tab)
+					end
+				end)
+			end
+
+			if tab.Frame then
+				bindMobileFallback(tab.Frame, function()
+					task.delay(0.22, function()
+						if tab.Selected and tab.ContainerFrame and not tab.ContainerFrame.Visible then
+							forceSelectEntry(entry)
+						end
+					end)
+				end, function()
+					forceSelectEntry(entry)
+				end)
+			end
 
 			local t = {}
-			t.section = kit.section
-			t.input = kit.input
-			t.slider = kit.slider
-			t.dropdown = kit.dropdown
-			t.info = kit.bigText
-			t.bigButton = kit.bigButton
 
-			function t.label(text, rich, noBg, plain)
-				local obj = page:CreateLabel(text)
-				local frame = newestFrame()
-				local content = frame and frame:FindFirstChild("LabelContent")
-				if content and rich then
-					content.RichText = true
+			local function lastRow()
+				local container = parent.Container
+				local kids = container and container:GetChildren()
+				return kids and kids[#kids]
+			end
+
+			local function fitControlWidth(row, width)
+				if not row then
+					return
 				end
-				if content and plain then
-					content:SetAttribute("HubPlain", true)
-				end
-				if frame and noBg then
-					frame.BackgroundTransparency = 1
-					for _, d in ipairs(frame:GetChildren()) do
-						if d:IsA("ImageLabel") then
-							d.Visible = false
-						end
+				local ctrlW = (metrics.winW - metrics.tabW < 340) and math.min(width, 118) or width
+				for _, child in ipairs(row:GetChildren()) do
+					if (child:IsA("TextButton") or child:IsA("Frame")) and child.AnchorPoint.X == 1 and child.Size.X.Offset >= 150 then
+						child.Size = UDim2.fromOffset(ctrlW, child.Size.Y.Offset)
 					end
 				end
+			end
+
+			function t.section(text)
+				parent = tab:AddSection(text)
+			end
+
+			function t.info(text)
+				local title, content = string.match(tostring(text), "^([^\n]+)\n(.*)$")
+				if not title then
+					title = tostring(text)
+					content = ""
+				end
+				local p = parent:AddParagraph({
+					Title = title,
+					Content = content,
+				})
+				if p and p.TitleLabel then
+					p.TitleLabel.TextWrapped = true
+					p.TitleLabel.AutomaticSize = Enum.AutomaticSize.Y
+				end
 				return {
-					row = frame,
+					row = p and p.Frame,
 					set = function(txt)
-						obj:UpdateLabel(txt)
+						if not p then
+							return
+						end
+						local a, b = string.match(tostring(txt), "^([^\n]+)\n(.*)$")
+						p:SetTitle(a or tostring(txt))
+						p:SetDesc(a and b or "")
 					end,
 				}
 			end
 
-			function t.toggle(title, default, cb, noBg)
-				page:CreateToggle(title, "", function(on)
-					closeDropdowns()
-					cb(on)
-				end)
-
-				local frame = newestFrame()
-				if frame and noBg then
-					frame.BackgroundTransparency = 1
-				end
-
-				if default then
-					local button = frame and frame:FindFirstChild("TButton")
-					if button then
-						fireButton(button)
+			function t.label(text, rich)
+				local p = parent:AddParagraph({
+					Title = tostring(text),
+					Content = "",
+				})
+				if p and p.TitleLabel then
+					if rich then
+						p.TitleLabel.RichText = true
 					end
+					p.TitleLabel.TextWrapped = true
+					p.TitleLabel.AutomaticSize = Enum.AutomaticSize.Y
 				end
+				if p and p.DescLabel and rich then
+					p.DescLabel.RichText = true
+				end
+				return {
+					row = p and p.Frame,
+					set = function(txt)
+						if p then
+							p:SetTitle(tostring(txt))
+						end
+					end,
+				}
 			end
 
 			function t.button(title, cb)
-				page:CreateButton(title, "", function()
-					closeDropdowns()
+				local lastRun = 0
+				local function fire()
+					local now = os.clock()
+					if now - lastRun < 0.2 then
+						return
+					end
+					lastRun = now
 					task.spawn(cb)
-				end)
+				end
+				local b = parent:AddButton({
+					Title = title,
+					Description = "",
+					Callback = fire,
+				})
+				if b and b.Frame then
+					bindMobileFallback(b.Frame, nil, fire)
+				end
+				return {
+					row = b and b.Frame,
+					set = function(txt)
+						if b then
+							b:SetTitle(tostring(txt))
+						end
+					end,
+				}
+			end
+
+			function t.bigButton(text, _, _, cb)
+				return t.button(text, cb)
+			end
+
+			function t.toggle(title, default, cb)
+				local ready = false
+				local tog = parent:AddToggle(nextId("Toggle_" .. title), {
+					Title = title,
+					Default = default == true,
+					Callback = function(on)
+						if not ready then
+							return
+						end
+						cb(on)
+					end,
+				})
+				ready = true
+				if default then
+					cb(true)
+				end
+				local row = lastRow()
+				if row and row:IsA("TextButton") then
+					bindMobileFallback(row, nil, function()
+						tog:SetValue(not tog.Value)
+					end)
+				end
+				return tog
+			end
+
+			function t.slider(title, min, max, default, step, cb)
+				local ready = false
+				local rounding = roundingForStep(step)
+				local sld = parent:AddSlider(nextId("Slider_" .. title), {
+					Title = title,
+					Description = "",
+					Default = default,
+					Min = min,
+					Max = max,
+					Rounding = rounding,
+					Callback = function(val)
+						if not ready then
+							return
+						end
+						if step and step > 0 and rounding > 0 then
+							val = math.floor(val / step + 0.5) * step
+							val = math.floor(val * 100 + 0.5) / 100
+						end
+						cb(val)
+					end,
+				})
+				ready = true
+
+				local row = lastRow()
+				if row then
+					for _, child in ipairs(row:GetChildren()) do
+						if child:IsA("Frame") and child:FindFirstChildOfClass("UISizeConstraint") then
+							local rail = child
+							local hit = new("TextButton", {
+								Name = "TouchSlideHit",
+								AnchorPoint = Vector2.new(0, 0.5),
+								Position = UDim2.new(0, 0, 0.5, 0),
+								Size = UDim2.new(1, 0, 0, 24),
+								BackgroundTransparency = 1,
+								Text = "",
+								Active = true,
+								ZIndex = 5,
+							}, rail)
+
+							local sliding, slideTouch = false, nil
+							local function applyFromInput(input)
+								local railX = rail.AbsolutePosition.X + 7
+								local railW = math.max(rail.AbsoluteSize.X - 14, 1)
+								local alpha = math.clamp((input.Position.X - railX) / railW, 0, 1)
+								sld:SetValue(min + (max - min) * alpha)
+							end
+
+							hit.InputBegan:Connect(function(input)
+								if isPointer(input) then
+									sliding = true
+									slideTouch = (input.UserInputType == Enum.UserInputType.Touch) and input or nil
+									applyFromInput(input)
+								end
+							end)
+							track(UserInputService.InputChanged:Connect(function(input)
+								if sliding and matchesPointer(input, slideTouch, Enum.UserInputType.MouseMovement) then
+									applyFromInput(input)
+								end
+							end))
+							track(UserInputService.InputEnded:Connect(function(input)
+								if sliding and matchesPointer(input, slideTouch, Enum.UserInputType.MouseButton1) then
+									sliding = false
+									slideTouch = nil
+								end
+							end))
+							break
+						end
+					end
+				end
+
+				return {
+					row = row,
+					set = function(v)
+						sld:SetValue(v)
+					end,
+				}
+			end
+
+			function t.dropdown(title, optsList, default, cb)
+				local values = {}
+				for _, opt in ipairs(optsList) do
+					table.insert(values, opt.label or opt.value)
+				end
+				local ready = false
+				local dd = parent:AddDropdown(nextId("Dropdown_" .. title), {
+					Title = title,
+					Values = values,
+					Multi = false,
+					Default = default,
+					Callback = function(val)
+						if not ready then
+							return
+						end
+						if val ~= nil then
+							cb(val)
+						end
+					end,
+				})
+				ready = true
+				patchOpenFrames()
+
+				local row = lastRow()
+				fitControlWidth(row, 160)
+				if row then
+					local openBtn = row:FindFirstChildOfClass("TextButton")
+					if openBtn then
+						bindMobileFallback(openBtn, nil, function()
+							if dd.Opened then
+								dd:Close()
+							else
+								dd:Open()
+							end
+						end)
+					end
+				end
+				return dd
+			end
+
+			function t.input(title, cb)
+				local ready = false
+				local inp = parent:AddInput(nextId("Input_" .. title), {
+					Title = title,
+					Default = "",
+					Placeholder = "0",
+					Numeric = false,
+					Finished = true,
+					Callback = function(val)
+						if not ready or val == "" then
+							return
+						end
+						task.spawn(cb, val)
+					end,
+				})
+				ready = true
+
+				local row = lastRow()
+				fitControlWidth(row, 160)
+				local box = row and row:FindFirstChildWhichIsA("TextBox", true)
+				if box then
+					box.FocusLost:Connect(function(enterPressed)
+						if not enterPressed and box.Text ~= "" then
+							inp:SetValue(box.Text)
+						end
+					end)
+				end
+
+				return inp
 			end
 
 			return t
@@ -5038,7 +4803,10 @@ function Tabs.Settings(ui)
 	settingsTab.toggle("Auto Attack", true, function(on)
 		state.autoAttack = on
 	end)
-	settingsTab.slider("Attack Delay", 0.05, 2, state.attackDelay, 0.01, function(value)
+	settingsTab.toggle("Fast Attack", true, function(on)
+		state.fastAttack = on
+	end)
+	settingsTab.slider("Attack Delay", 0, 2, state.attackDelay, 0.01, function(value)
 		state.attackDelay = value
 		saveSetting("attackDelay", value)
 	end, 5)
@@ -5225,87 +4993,94 @@ end
 -- KHỞI ĐỘNG
 --------------------------------------------------------------------
 local ui = nil
-local usingLibrary = false
+local loadedLibrary = nil
+local guiLoaded = false
 
-if CONFIG.USE_LIBRARY then
-	local library, libraryError = loadLibrary()
-
-	if library then
-		local okUi, result = pcall(makeLibraryUi, library)
-		if okUi then
-			ui = result
-			usingLibrary = true
-			print("[Hub] Đang dùng thư viện VanisUI. Bấm tên trang ở cột bên trái để mở.")
-		else
-			print("[Hub] LỖI dựng GUI thư viện: " .. tostring(result))
-		end
-	else
-		print("[Hub] Không dùng được thư viện GUI (" .. tostring(libraryError) .. ")")
-	end
-else
-	print("[Hub] USE_LIBRARY = false: dùng GUI dự phòng")
-end
-
-local function buildFallback()
-	local okFb, fb = pcall(makeFallbackUi)
-	if okFb then
-		return fb
-	end
-
-	print("[Hub] LỖI dựng GUI dự phòng: " .. tostring(fb))
-	print("[Hub] Không dựng được GUI nào trên executor " .. EXECUTOR_NAME .. ". Thử đổi CONFIG.GUI_PARENT = \"playergui\" rồi chạy lại.")
-	return makeNullUi()
-end
-
-if not ui then
-	print("[Hub] Chuyển sang GUI dự phòng có sẵn trong script")
-	ui = buildFallback()
-end
-
-local okTabs, totalTabs = buildMenu(ui)
-if usingLibrary and okTabs == 0 then
-	print("[Hub] Không tab nào dựng được trên thư viện, chuyển sang GUI dự phòng")
+local function kickLoadError(reason)
+	print("[Hub] LỖI tải GUI: " .. tostring(reason))
 	pcall(function()
-		if ui.gui then
-			ui.gui:Destroy()
+		if genv.__WAZUZU_CLEANUP then
+			genv.__WAZUZU_CLEANUP()
 		end
 	end)
-	for k in pairs(labels) do
-		labels[k] = nil
-	end
-	ui = buildFallback()
-	okTabs, totalTabs = buildMenu(ui)
-end
-print("[Hub] Đã dựng " .. okTabs .. "/" .. totalTabs .. " tab")
-
-pcall(styleGui, ui.gui)
-
-if ui.firstButton and getconnections then
 	pcall(function()
-		for _, c in ipairs(getconnections(ui.firstButton.MouseButton1Down)) do
-			c:Fire()
+		localPlayer:Kick("ERROR WHEN LOADING SCRIPT")
+	end)
+end
+
+-- Nếu quá 60s vẫn chưa tải xong GUI Fluent thì kick với thông báo "ERROR WHEN LOADING SCRIPT"
+task.delay(CONFIG.GUI_LOAD_TIMEOUT, function()
+	if alive() and not guiLoaded then
+		kickLoadError("quá " .. tostring(CONFIG.GUI_LOAD_TIMEOUT) .. " giây")
+	end
+end)
+
+local loadDeadline = os.clock() + CONFIG.GUI_LOAD_TIMEOUT
+local lastErr = nil
+local okTabs, totalTabs = 0, 0
+
+while alive() and os.clock() < loadDeadline do
+	local library, libraryError = loadLibrary()
+	if library then
+		local okUi, result = pcall(makeLibraryUi, library)
+		if okUi and result and result.gui and result.gui.Parent then
+			ui = result
+			loadedLibrary = library
+			okTabs, totalTabs = buildMenu(ui)
+			if okTabs > 0 then
+				break
+			end
+			lastErr = "dựng được 0/" .. tostring(totalTabs) .. " tab"
+		else
+			lastErr = okUi and "không gắn được ScreenGui" or tostring(result)
 		end
+		pcall(function()
+			library:Destroy()
+		end)
+		for k in pairs(labels) do
+			labels[k] = nil
+		end
+		ui = nil
+		loadedLibrary = nil
+	else
+		lastErr = libraryError
+	end
+
+	print("[Hub] Đang thử tải lại Fluent UI (" .. tostring(lastErr) .. ")...")
+	task.wait(2)
+end
+
+if not alive() then
+	return
+end
+
+if not ui or okTabs == 0 or not (ui.gui and ui.gui.Parent) then
+	kickLoadError(lastErr or "hết thời gian chờ")
+	return
+end
+
+guiLoaded = true
+print("[Hub] Đang dùng thư viện Fluent UI. Đã dựng " .. okTabs .. "/" .. totalTabs .. " tab")
+
+if ui.syncAll then
+	pcall(ui.syncAll)
+end
+
+if ui.selectTab then
+	pcall(ui.selectTab, 1)
+end
+
+if loadedLibrary then
+	pcall(function()
+		loadedLibrary:Notify({
+			Title = CONFIG.HUB_NAME,
+			Content = "Đã tải xong " .. okTabs .. "/" .. totalTabs .. " tab.",
+			Duration = 5,
+		})
 	end)
 end
 
 task.spawn(workerLoop)
-
-task.spawn(function()
-	while alive() do
-		if state.autoAttack and not getMode() and not state.candy_running and not ctl.paused then
-			local char = getParts()
-			if char then
-				for _, item in ipairs(char:GetChildren()) do
-					if item:IsA("Tool") and WEAPON_TIPS[string.lower(item.ToolTip)] then
-						pcall(fireTool, item)
-						break
-					end
-				end
-			end
-		end
-		task.wait(state.attackDelay)
-	end
-end)
 
 task.spawn(function()
 	while alive() do
@@ -5428,7 +5203,9 @@ genv.__WAZUZU_CLEANUP = function()
 		pcall(clearEspGroup, group)
 	end
 	pcall(function()
-		if ui and ui.gui then
+		if ui and ui.destroy then
+			ui.destroy()
+		elseif ui and ui.gui then
 			ui.gui:Destroy()
 		end
 	end)
